@@ -2240,8 +2240,121 @@ function sincronizarPeriodoConceptos() {
     }
   }
 
+  aplicarItemsAlquilerMensualARecibo();
   calcPunitorios(); // el período de Alquiler cambió, recalcula si corresponde
   calcTotal();
+}
+
+
+// ============================================================
+// RECIBO ← ALQUILERES MENSUALES
+// Al armar un recibo, los ítems cargados en Propiedades → Alquileres
+// Mensuales (del mes del Período) se pasan solos a su leyenda del recibo:
+// TGI, API, Aguas, EPE, Gas, Expensas, Seguro, Honorarios, Averiguaciones,
+// Sellado, Punitorios. Lo que no corresponde a ninguna leyenda va a "Otro"
+// (con el detalle) y, si hay un segundo ítem así, a "Seguro".
+// "Monto alquiler" y "Monto Gastos administrativos" NO se tocan: siguen
+// saliendo de Valores Históricos como siempre. Solo LEE los datos.
+// ============================================================
+function reciboClasificarItemAlq(desc) {
+  const t = String(desc == null ? '' : desc).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (/^monto alquiler$/.test(t) || /^monto gastos administrativos$/.test(t)) return { skip: true };
+  // Deudas, descuentos y diferencias son otra cosa que la boleta del mes → "Otro"
+  if (/deuda|descuento|diferencia/.test(t)) return { concepto: null, regex: null, bajo: true };
+  const reglas = [
+    ['Honorarios', /honorarios/], ['Averiguaciones', /averiguaci/], ['Sellado', /sellado/],
+    ['Punitorios', /punitorio/], ['Seguro', /\bseguro\b/], ['Municipal (TGI)', /\btgi\b/],
+    ['Inmobiliario (API)', /\bapi\b|inmobiliario/], ['Aguas Provinciales', /\baguas?\b/],
+    ['Luz (EPE)', /\bepe\b/], ['Gas (Litoral Gas)', /\bgas\b/], ['Expensas', /expensas/]
+  ];
+  for (const [c, re] of reglas) if (re.test(t)) {
+    // las "extraordinarias" ceden el lugar a la expensa común si hay las dos
+    return { concepto: c, regex: re, bajo: /extra/.test(t) };
+  }
+  return { concepto: null, regex: null, bajo: true };
+}
+
+function reciboItemsDeAlquileresMensuales(carpeta, domicilio, mes, anio) {
+  let props;
+  try { props = JSON.parse(localStorage.getItem('alq_props_' + anio + '_' + mes) || 'null'); } catch (e) { props = null; }
+  if (!Array.isArray(props)) return [];
+  const norm = x => String(x == null ? '' : x).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  let m = props.filter(p => p && norm(p.carpeta) === norm(carpeta));
+  if (m.length > 1 && domicilio) {
+    const m2 = m.filter(p => norm(p.direccion) === norm(domicilio));
+    if (m2.length) m = m2;
+  }
+  if (!m.length) return [];
+  return (m[0].items || []).filter(it => it && (parseFloat(it.val) || 0) !== 0);
+}
+
+let _reciboAlqFirma = '';
+function aplicarItemsAlquilerMensualARecibo() {
+  const form = document.getElementById('conceptos-container');
+  if (!form) return;
+  const valEl = c => document.querySelector('[data-concepto="' + c + '"]');
+  const perEl = c => document.querySelector('[data-periodo-concepto="' + c + '"]');
+
+  // 1) Deshacer lo que se había completado solo antes (cambio de carpeta/período)
+  document.querySelectorAll('[data-concepto][data-alqper]').forEach(el => {
+    const c = el.dataset.concepto;
+    if (el.dataset.alqauto === '1') {
+      el.value = 0; delete el.dataset.alqauto;
+      if (c === 'Punitorios') el.dataset.manual = '0';
+    }
+    const pe = perEl(c);
+    if (pe && pe.value === el.dataset.alqper) pe.value = '';   // solo si el texto sigue siendo el que se puso solo
+    delete el.dataset.alqper;
+  });
+
+  const carpeta = (document.getElementById('r_carpeta').value || '').trim();
+  const per = parsePeriodoMesAnio(reciboPeriodoAMMYY(document.getElementById('r_periodo').value));
+  if (!carpeta || !per) { _reciboAlqFirma = ''; return; }
+  const items = reciboItemsDeAlquileresMensuales(carpeta, document.getElementById('r_domicilio').value, per.mes, per.anio);
+  if (!items.length) { _reciboAlqFirma = ''; return; }
+
+  // 2) Clasificar
+  const cand = [];   // {concepto, desc, val, bajo}
+  const sobrantes = [];
+  items.forEach(it => {
+    const cl = reciboClasificarItemAlq(it.desc);
+    if (cl.skip) return;
+    const val = parseFloat(it.val) || 0;
+    const desc = String(it.desc || '').trim();
+    if (!cl.concepto) sobrantes.push({ desc, val });
+    else cand.push({ concepto: cl.concepto, regex: cl.regex, desc, val, bajo: cl.bajo });
+  });
+  const asignado = {};  // concepto -> {val, per}
+  [false, true].forEach(bajo => cand.filter(x => x.bajo === bajo).forEach(x => {
+    const ocupado = asignado[x.concepto] || (valEl(x.concepto) && (parseFloat(valEl(x.concepto).value) || 0) !== 0);
+    if (ocupado) { if (!asignado[x.concepto]) return; sobrantes.push({ desc: x.desc, val: x.val }); return; }
+    const resto = x.desc.replace(new RegExp(x.regex.source.replace(/\\b/g, ''), 'i'), ' ').replace(/^[\s:\-–—.,]+|[\s:\-–—.,]+$/g, '').replace(/\s+/g, ' ').trim();
+    asignado[x.concepto] = { val: x.val, per: resto };
+  }));
+
+  // 3) Sobrantes: el primero a "Otro", el segundo a "Seguro" (si está libre); más de dos se suman en "Otro"
+  const libre = c => !asignado[c] && !(valEl(c) && (parseFloat(valEl(c).value) || 0) !== 0);
+  sobrantes.forEach(x => {
+    if (!asignado['Otro'] && libre('Otro')) asignado['Otro'] = { val: x.val, per: x.desc };
+    else if (!asignado['Seguro'] && libre('Seguro')) asignado['Seguro'] = { val: x.val, per: x.desc };
+    else if (asignado['Otro']) { asignado['Otro'].val += x.val; asignado['Otro'].per += ' + ' + x.desc; }
+    else if (asignado['Seguro']) { asignado['Seguro'].val += x.val; asignado['Seguro'].per += ' + ' + x.desc; }
+  });
+
+  // 4) Volcar al formulario (sin pisar lo que se escribió a mano)
+  let n = 0;
+  Object.entries(asignado).forEach(([c, a]) => {
+    const el = valEl(c); if (!el) return;
+    if ((parseFloat(el.value) || 0) !== 0) return;
+    el.value = a.val; el.dataset.alqauto = '1'; n++;
+    if (c === 'Punitorios') el.dataset.manual = '1';
+    const pe = perEl(c); if (pe) { pe.value = a.per; el.dataset.alqper = a.per; }
+    if (!el.dataset.alqlisten) { el.dataset.alqlisten = '1'; el.addEventListener('input', () => { delete el.dataset.alqauto; }); }
+    if (pe && !pe.dataset.alqlisten) { pe.dataset.alqlisten = '1'; pe.addEventListener('input', () => { delete el.dataset.alqauto; }); }
+  });
+  const firma = carpeta + '|' + per.mes + '/' + per.anio + '|' + JSON.stringify(asignado);
+  if (n && firma !== _reciboAlqFirma) showToast('Se agregaron ' + n + ' ítem(s) de Alquileres Mensuales al recibo');
+  _reciboAlqFirma = firma;
 }
 
 function calcPunitorios() {
@@ -7390,6 +7503,7 @@ function fillReciboFromCochera(c) {
   // Solo completar el alquiler (cocheras no tienen gastos admin)
   const alqEl = document.querySelector('[data-concepto="Alquiler"]');
   if(alqEl && c.alquiler && !isNaN(parseFloat(c.alquiler))) alqEl.value = parseFloat(c.alquiler);
+  aplicarItemsAlquilerMensualARecibo();
   calcPunitorios();
 }
 function fillReciboFromProp(p) {
@@ -7421,6 +7535,7 @@ function fillReciboFromProp(p) {
   } else if (gaEl && p.gastos && !isNaN(parseFloat(p.gastos))) {
     gaEl.value = parseFloat(p.gastos);
   }
+  aplicarItemsAlquilerMensualARecibo();
   calcPunitorios();
 }
 function clearReciboFields() {
