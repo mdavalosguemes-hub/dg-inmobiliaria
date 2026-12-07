@@ -5550,6 +5550,11 @@ function cargarPropiedadesDelPropietario() {
 
   if (!propsList.length) {
     selectorEl.innerHTML = '';
+    const cochList = carpetas.map(c => (getCocherasData()||[]).find(x => String(x.carpeta) === String(c))).filter(Boolean);
+    if (cochList.length) {
+      detailEl.innerHTML = '<div style="font-size:13px;padding:10px">' + cochList.map(c => '\u{1F697} <strong>' + c.carpeta + '</strong> — ' + (c.direccion||'')).join('<br>') + '</div>';
+      return;
+    }
     detailEl.innerHTML = '<p style="color:var(--text-muted);text-align:center;padding:20px">No se encontraron propiedades para las carpetas: ' + carpetas.join(', ') + '</p>';
     return;
   }
@@ -5616,15 +5621,23 @@ function mostrarSelectorPropExistente() {
   const cont = document.getElementById('owner-selector-existente');
   const props = (getData('prop_data')||[]).filter(p=>p.carpeta && p.carpeta!=='-')
     .sort((a,b)=>(parseFloat(a.carpeta)||0)-(parseFloat(b.carpeta)||0));
+  // Las cocheras también se pueden asignar (hay propietarios solo de cocheras)
+  const cocheras = visibles(getCocherasData()||[]).filter(c=>c.carpeta && c.carpeta!=='-')
+    .sort((a,b)=>String(a.carpeta).localeCompare(String(b.carpeta), undefined, {numeric:true}));
   cont.style.display = 'block';
   cont.innerHTML = `
     <div style="display:flex;gap:8px;align-items:center;background:var(--bg-subtle);padding:10px;border-radius:8px">
       <select class="form-control" id="owner-select-prop-existente" style="flex:1">
-        <option value="">-- Buscar propiedad por carpeta o dirección --</option>
+        <option value="">-- Buscar propiedad o cochera por carpeta o dirección --</option>
         ${props.map(p => {
           const duenioActual = getOwnerName(p.carpeta);
           const nota = (duenioActual && duenioActual !== '-') ? ` (actualmente: ${duenioActual})` : '';
           return `<option value="${p.carpeta}">${p.carpeta} — ${p.direccion||''}${nota}</option>`;
+        }).join('')}
+        ${cocheras.map(c => {
+          const duenioActual = getOwnerName(c.carpeta);
+          const nota = (duenioActual && duenioActual !== '-') ? ` (actualmente: ${duenioActual})` : '';
+          return `<option value="${c.carpeta}">\u{1F697} ${c.carpeta} — ${c.direccion||''}${nota}</option>`;
         }).join('')}
       </select>
       <button class="btn btn-primary btn-sm" onclick="confirmarAsignarPropExistente()">Agregar</button>
@@ -6431,7 +6444,7 @@ function saveOwner() {
   // Una propiedad no puede quedar asignada a dos propietarios a la vez: por
   // cada carpeta que este propietario reclama, se la sacamos de cualquier
   // OTRO propietario que la tuviera cargada.
-  desasignarCarpetasDeOtrosPropietarios(data, updated.carpetas, currentId);
+  desasignarCarpetasDeOtrosPropietarios(data, updated.carpetas, currentId || updated.id);
   setData('owner_data',data); closeModal('modal-propietario'); renderPropietarios(); showToast('Propietario guardado');
 }
 
